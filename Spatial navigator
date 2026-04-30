@@ -1,0 +1,412 @@
+import os
+import cv2
+import time
+import urllib.request
+import threading
+import numpy as np
+from flask import Flask, render_template_string, Response, jsonify
+
+# ====================================================================
+# Configuration & AI Model Setup
+# ====================================================================
+
+# We use MobileNet-SSD for real-time object detection because it is 
+# lightweight and runs efficiently on CPU/Laptop webcams.
+MODEL_URL = "https://raw.githubusercontent.com/chuanqi305/MobileNet-SSD/master/mobilenet_iter_73000.caffemodel"
+PROTOTXT_URL = "https://raw.githubusercontent.com/chuanqi305/MobileNet-SSD/master/deploy.prototxt"
+
+MODELS_DIR = "models"
+if not os.path.exists(MODELS_DIR):
+    os.makedirs(MODELS_DIR)
+
+model_path = os.path.join(MODELS_DIR, "mobilenet_iter_73000.caffemodel")
+prototxt_path = os.path.join(MODELS_DIR, "deploy.prototxt")
+
+print("Checking for AI models...")
+if not os.path.exists(model_path):
+    print("Downloading MobileNet-SSD model weights (this might take a moment)...")
+    urllib.request.urlretrieve(MODEL_URL, model_path)
+if not os.path.exists(prototxt_path):
+    print("Downloading MobileNet-SSD prototxt...")
+    urllib.request.urlretrieve(PROTOTXT_URL, prototxt_path)
+
+print("Loading AI Vision Model...")
+net = cv2.dnn.readNetFromCaffe(prototxt_path, model_path)
+
+# Classes standard to this MobileNet SSD model
+CLASSES = ["background", "aeroplane", "bicycle", "bird", "boat",
+           "bottle", "bus", "car", "cat", "chair", "cow", "diningtable",
+           "dog", "horse", "motorbike", "person", "pottedplant", "sheep",
+           "sofa", "train", "tvmonitor"]
+
+# ====================================================================
+# Flask Web Server Setup
+# ====================================================================
+
+app = Flask(__name__)
+
+# Global variables for cross-thread synchronization
+latest_detections = []
+camera = None
+
+def get_camera():
+    global camera
+    if camera is None:
+        camera = cv2.VideoCapture(0) # Use the default laptop webcam
+    return camera
+
+def generate_frames():
+    """Generator function that yields camera video frames and runs AI detection."""
+    global latest_detections
+    cam = get_camera()
+    
+    while True:
+        success, frame = cam.read()
+        if not success:
+            time.sleep(0.1)
+            continue
+            
+        height, width = frame.shape[:2]
+        
+        # Preprocess the frame for MobileNet-SSD
+        blob = cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 0.007843, (300, 300), 127.5)
+        net.setInput(blob)
+        detections = net.forward()
+        
+        current_detections = []
+        for i in np.arange(0, detections.shape[2]):
+            confidence = detections[0, 0, i, 2]
+            
+            # Filter out weak detections (Confidence Threshold)
+            if confidence > 0.5:
+                idx = int(detections[0, 0, i, 1])
+                label = CLASSES[idx]
+                
+                # We mainly care about obstacles like people, cars, bikes, etc.
+                if label not in ["person", "car", "bus", "bicycle", "motorbike", "chair", "dog"]:
+                    continue
+
+                box = detections[0, 0, i, 3:7] * np.array([width, height, width, height])
+                (startX, startY, endX, endY) = box.astype("int")
+                
+                # Spatial Audio Calculation:
+                # Calculate center x and normalize between -1 (Left) and 1 (Right)
+                center_x = (startX + endX) / 2
+                pan_val = (center_x / width) * 2 - 1
+                
+                # Approximate distance: Larger bounding box height = closer to camera
+                bbox_height = endY - startY
+                # Distance metric mapping 1 (far) to 0 (very close)
+                distance = max(0, min(1, 1 - (bbox_height / height)))
+                
+                current_detections.append({
+                    "label": label,
+                    "confidence": float(confidence),
+                    "pan": float(pan_val),
+                    "distance": float(distance),
+                    "box": [int(startX), int(startY), int(endX), int(endY)]
+                })
+                
+                # Draw visual feedback for the web feed
+                cv2.rectangle(frame, (startX, startY), (endX, endY), (0, 255, 255), 2)
+                y = startY - 15 if startY - 15 > 15 else startY + 15
+                cv2.putText(frame, f"{label}: {confidence:.2f}", (startX, y), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+        latest_detections = current_detections
+        
+        # Encode frame as JPEG to serve via HTTP
+        ret, buffer = cv2.imencode('.jpg', frame)
+        frame_bytes = buffer.tobytes()
+        
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+
+@app.route('/video_feed')
+def video_feed():
+    """Route to stream the live webcam feed with AI overlay."""
+    return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/api/detections')
+def get_detections():
+    """REST API endpoint for the frontend to fetch latest AI detections."""
+    return jsonify(latest_detections)
+
+
+# ====================================================================
+# Front-End Integration (HTML/CSS/JS)
+# ====================================================================
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Spatial Audio Navigator & Tracker</title>
+    <!-- Modern, Premium UI aesthetics -->
+    <style>
+        :root {
+            --primary: #00f2fe;
+            --primary-glow: rgba(0, 242, 254, 0.5);
+            --bg-dark: #0f1115;
+            --card-bg: #1a1d24;
+            --text-main: #ffffff;
+            --text-muted: #8b949e;
+        }
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background: var(--bg-dark);
+            color: var(--text-main);
+            margin: 0;
+            padding: 30px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        h1 {
+            color: var(--primary);
+            text-align: center;
+            font-size: 2.5rem;
+            text-shadow: 0 0 15px var(--primary-glow);
+            margin-bottom: 10px;
+        }
+        .subtitle {
+            color: var(--text-muted);
+            margin-bottom: 30px;
+            text-align: center;
+        }
+        .container {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 25px;
+            width: 100%;
+            max-width: 800px;
+        }
+        .card {
+            background: var(--card-bg);
+            border-radius: 16px;
+            padding: 25px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            flex: 1;
+            min-width: 320px;
+            border: 1px solid rgba(255,255,255,0.05);
+            transition: transform 0.3s ease;
+        }
+        .card:hover { transform: translateY(-3px); }
+        .card h2 {
+            margin-top: 0;
+            border-bottom: 1px solid rgba(255,255,255,0.1);
+            padding-bottom: 10px;
+            font-size: 1.4rem;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        #video-feed {
+            width: 100%;
+            border-radius: 12px;
+            border: 2px solid rgba(0, 242, 254, 0.3);
+            box-shadow: 0 0 20px var(--primary-glow);
+            background: #000;
+        }
+        button {
+            background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
+            color: #000;
+            border: none;
+            padding: 16px 35px;
+            font-size: 18px;
+            font-weight: 700;
+            border-radius: 30px;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            box-shadow: 0 5px 15px var(--primary-glow);
+        }
+        button:hover {
+            transform: scale(1.05);
+            box-shadow: 0 8px 25px var(--primary-glow);
+        }
+        #start-btn { margin-bottom: 10px; }
+        .btn-running {
+            background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%) !important;
+            box-shadow: 0 5px 15px rgba(56, 249, 215, 0.5) !important;
+        }
+        #status { font-size: 16px; color: var(--text-muted); margin-bottom: 30px; font-weight: 500;}
+        .detection-log {
+            height: 180px;
+            overflow-y: auto;
+            background: rgba(0,0,0,0.4);
+            padding: 15px;
+            border-radius: 8px;
+            font-family: 'Courier New', Courier, monospace;
+            margin-top: 15px;
+            border: 1px solid rgba(0, 242, 254, 0.2);
+            color: #4facfe;
+        }
+        .log-entry { margin-bottom: 5px; border-bottom: 1px dashed rgba(255,255,255,0.1); padding-bottom: 5px; }
+        .log-time { color: var(--text-muted); font-size: 0.85em; }
+    </style>
+</head>
+<body>
+
+    <h1>🎧 Spatial Audio Navigator</h1>
+    <div class="subtitle">Real-time object mapping & auditory guidance system</div>
+    
+    <button id="start-btn">Initialize Navigation & Audio</button>
+    <div id="status">System idle. Waiting for initialization...</div>
+
+    <div class="container">
+        <!-- AI Vision Side -->
+        <div class="card">
+            <h2>👁️ AI Environmental Awareness</h2>
+            <img id="video-feed" src="/video_feed" alt="Video Feed" />
+            <div style="margin-top:20px; font-weight:600; color:var(--text-muted);">Real-time Telemetry Logs</div>
+            <div id="detection-log" class="detection-log"></div>
+        </div>
+    </div>
+
+    <script>
+        let isRunning = false;
+        let audioCtx;
+        let lastSpoken = 0;
+        let lastSpokenLabel = "";
+
+        // ==========================================
+        // 1. Web Audio API (Spatialization)
+        // ==========================================
+        function playSpatialBeep(panValue, distance) {
+            if (!audioCtx) return;
+            
+            // Create audio nodes
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            const panner = audioCtx.createStereoPanner();
+            
+            // Pan: -1 (full left) to 1 (full right)
+            panner.pan.value = panValue;
+            
+            // Frequency scales with distance: 
+            // Closer objects trigger higher-pitched, more urgent beeps
+            oscillator.frequency.value = 300 + ((1 - distance) * 900); 
+            oscillator.type = "sine";
+            
+            // Sound envelope (quick beep)
+            gainNode.gain.setValueAtTime(0.15, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.2);
+            
+            // Connect nodes
+            oscillator.connect(panner);
+            panner.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            
+            oscillator.start();
+            oscillator.stop(audioCtx.currentTime + 0.2);
+        }
+
+        // ==========================================
+        // 2. Web Speech API (Voice API)
+        // ==========================================
+        function speak(text) {
+            if ('speechSynthesis' in window) {
+                const utterance = new SpeechSynthesisUtterance(text);
+                // Try to select a clear English voice
+                const voices = speechSynthesis.getVoices();
+                const engVoice = voices.find(v => v.lang.includes('en-') && v.name.includes('Google'));
+                if (engVoice) utterance.voice = engVoice;
+                
+                utterance.rate = 1.1; // Slightly faster for quick navigation
+                speechSynthesis.speak(utterance);
+            }
+        }
+
+        // ==========================================
+        // User Interface Actions
+        // ==========================================
+        document.getElementById('start-btn').addEventListener('click', () => {
+            if (!isRunning) {
+                // AudioContext must be resumed/created inside a user gesture
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                if (audioCtx.state === 'suspended') {
+                    audioCtx.resume();
+                }
+                
+                isRunning = true;
+                document.getElementById('status').innerHTML = "🟢 System Active | Telemetry & Audio Online";
+                
+                const btn = document.getElementById('start-btn');
+                btn.innerText = "Tracking Active";
+                btn.classList.add('btn-running');
+
+                speak("Spatial Audio Navigator Framework initialized. Scanning environment.");
+                logEvent("System booted. Connecting to AI inference server...");
+                
+                // Poll the AI backend for obstacle detections continuously
+                setInterval(fetchDetections, 250);
+            }
+        });
+
+        function logEvent(msg) {
+            const logDiv = document.getElementById('detection-log');
+            const time = new Date().toLocaleTimeString();
+            logDiv.innerHTML = `<div class="log-entry"><span class="log-time">[${time}]</span> ${msg}</div>` + logDiv.innerHTML;
+        }
+
+        // ==========================================
+        // 3. Fetching from Python Backend
+        // ==========================================
+        async function fetchDetections() {
+            if (!isRunning) return;
+            try {
+                const res = await fetch('/api/detections');
+                const detections = await res.json();
+                
+                if (detections.length > 0) {
+                    // For feedback, process the most confident object
+                    // In a production app, you might cluster these or trigger sounds for multiple
+                    const obj = detections.reduce((prev, current) => (prev.confidence > current.confidence) ? prev : current);
+                    
+                    // 1. Trigger Web Audio API spatial beep
+                    playSpatialBeep(obj.pan, obj.distance);
+                    
+                    // 2. Trigger Voice API semantic alert (Throttle to max 1 alert every 3.5s per object type)
+                    const now = Date.now();
+                    if (now - lastSpoken > 3500 || obj.label !== lastSpokenLabel) {
+                        
+                        let direction = "ahead";
+                        if (obj.pan < -0.3) direction = "on your left";
+                        if (obj.pan > 0.3) direction = "on your right";
+                        
+                        let distDesc = obj.distance < 0.25 ? "very close" : "nearby";
+                        
+                        // Example: "Person very close on your left"
+                        const alertScript = `${obj.label} ${distDesc} ${direction}`;
+                        speak(alertScript);
+                        
+                        lastSpoken = now;
+                        lastSpokenLabel = obj.label;
+                        
+                        logEvent(`⚠️ Obstacle alert: ${obj.label} (Conf: ${(obj.confidence*100).toFixed(1)}%) at Pan: ${obj.pan.toFixed(2)}`);
+                    }
+                }
+            } catch (e) {
+                console.error("Error communicating with AI backend stream.", e);
+            }
+        }
+    </script>
+</body>
+</html>
+"""
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+if __name__ == '__main__':
+    print("=" * 60)
+    print("🚀 Starting Spatial Audio Navigator Backend (No Maps)...")
+    print("📡 AI Model loaded, mapping webcam to UI.")
+    print("🌐 Open your browser at: http://127.0.0.1:5000")
+    print("=" * 60)
+    # Threaded=True to handle video streaming and API hits concurrently
+    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
